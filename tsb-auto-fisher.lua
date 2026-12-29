@@ -45,6 +45,9 @@ local CONFIG = {
 	AfkFps = 15, -- FPS cap while the saver is on
 	AfkReelFps = 60, -- FPS cap during the reel minigame, so the bot doesn't lose fish
 	NormalFps = 60, -- FPS cap to restore if the executor can't report the current one
+	WebhookUrl = "", -- Discord webhook; set it in the menu, never put it in this public file
+	LogCatches = true,
+	LogFails = true,
 	AutoOpenPresent = true, -- automatically open caught presents via ChristmasShop.Fx
 	StuckTimeout = 18, -- seconds without a new bite before moving to the next spot
 	ReelTimeout = 45, -- seconds before a hung minigame counts as stuck
@@ -90,6 +93,13 @@ local state = {
 	lastTryAt = 0,
 }
 
+local function cancelFishing()
+	if state.activeMinigame then
+		state.interrupted = true
+	end
+	pcall(Client.cancel)
+end
+
 local function setPressed(pressed: boolean)
 	if Minigame.Pressed ~= pressed then
 		Minigame.Pressed = pressed
@@ -102,6 +112,112 @@ local function resetTracker()
 	state.hookVel = 0
 	state.fishVel = 0
 	setPressed(false)
+end
+
+----------------------------------------------------------------
+-- Discord webhook logs. Messages are queued and sent in the background, one every 2 s,
+-- so the bot never waits for Discord and doesn't hit its rate limit.
+----------------------------------------------------------------
+local HttpService = game:GetService("HttpService")
+local WEBHOOK_FILE = "TSBFisher/webhook.txt"
+local httpRequest: any = request or http_request or (syn and syn.request)
+
+local webhook = {
+	queue = {} :: { any },
+	sending = false,
+	caught = 0,
+	lost = 0,
+}
+
+local function isWebhookUrl(url: string): boolean
+	for _, host in ipairs({ "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com" }) do
+		local prefix = "https://" .. host .. "/api/webhooks/"
+		if string.sub(url, 1, #prefix) == prefix then
+			return true
+		end
+	end
+	return false
+end
+
+-- returns ok, HTTP status, seconds to wait if rate limited
+local function postWebhook(title: string, color: number): (boolean, number, number)
+	local ok, res = pcall(httpRequest, {
+		Url = CONFIG.WebhookUrl,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = HttpService:JSONEncode({
+			username = "TSB Fisher",
+			allowed_mentions = { parse = {} },
+			embeds = {
+				{
+					title = title,
+					color = color,
+					description = string.format(
+						"Игрок: ||%s||\nЗа сессию: поймано %d, сорвалось %d",
+						LocalPlayer.Name,
+						webhook.caught,
+						webhook.lost
+					),
+					timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+				},
+			},
+		}),
+	})
+	if not ok or type(res) ~= "table" then
+		return false, 0, 0
+	end
+	local code = tonumber(res.StatusCode) or 0
+	return code >= 200 and code < 300, code, if code == 429 then 5 else 0
+end
+
+local function sendLog(title: string, color: number)
+	if not httpRequest or not isWebhookUrl(CONFIG.WebhookUrl) then
+		return
+	end
+	if #webhook.queue >= 20 then
+		table.remove(webhook.queue, 1) -- drop the oldest instead of piling up
+	end
+	table.insert(webhook.queue, { title = title, color = color })
+	if webhook.sending then
+		return
+	end
+	webhook.sending = true
+	task.spawn(function()
+		while #webhook.queue > 0 do
+			local item = table.remove(webhook.queue, 1)
+			local ok, code, retryAfter = postWebhook(item.title, item.color)
+			if retryAfter > 0 then
+				table.insert(webhook.queue, 1, item)
+				task.wait(retryAfter)
+			else
+				if not ok then
+					warn("[TSB-AutoFish] Webhook error, HTTP " .. code)
+				end
+				task.wait(2)
+			end
+		end
+		webhook.sending = false
+	end)
+end
+
+-- result is what Minigame.Play returned: true = caught, false = lost
+local function reportCatch(result: any)
+	if state.interrupted then
+		return -- we cancelled it ourselves (stuck or a player came close)
+	end
+	if result == true then
+		webhook.caught += 1
+		if CONFIG.LogCatches then
+			sendLog("✅ Рыба поймана", 0x2ECC71)
+		end
+	elseif result == false then
+		webhook.lost += 1
+		if CONFIG.LogFails then
+			sendLog("❌ Рыба сорвалась", 0xE74C3C)
+		end
+	else
+		log("Unknown minigame result:", result)
+	end
 end
 
 -- FastMode: tune client timings & force minimum 4.00s biteWait seed
@@ -175,6 +291,7 @@ state.originalPlay = origPlay
 Minigame.Play = function(self: any, ...)
 	state.activeMinigame = self
 	state.bites += 1
+	state.interrupted = false
 	resetTracker()
 	log("Minigame started, HookSize =", self.Config and self.Config.HookSize, "Difficulty =", self.Config and self.Config.Difficulty)
 	local ok, res = pcall(origPlay, self, ...)
@@ -185,6 +302,7 @@ Minigame.Play = function(self: any, ...)
 	if not ok then
 		error(res)
 	end
+	task.spawn(reportCatch, res)
 	return res
 end
 
@@ -465,7 +583,7 @@ local function switchSpot(hrp: any)
 	if current then
 		state.fails[current] = (state.fails[current] or 0) + 1
 	end
-	pcall(Client.cancel) -- reset a possibly stuck cast
+	cancelFishing() -- reset a possibly stuck cast
 	local nextOne = chooseSpot(current) or current
 	if nextOne then
 		moveToSpot(nextOne, hrp)
@@ -502,7 +620,7 @@ local function unstick(hrp: any)
 		switchSpot(hrp)
 	end
 	state.busy = true
-	pcall(Client.cancel)
+	cancelFishing()
 	print("[TSB-AutoFish] Stuck: M1, then rod again")
 	task.spawn(function()
 		task.wait(0.3)
@@ -715,7 +833,7 @@ local function stepAntiSkill(): boolean
 		local distToThreat = nearestThreatDist(state.anchorSpot.pos)
 		if distToThreat < CONFIG.ThreatRadius then
 			if Cast.state(LocalPlayer) ~= nil then
-				pcall(Client.cancel)
+				cancelFishing()
 			end
 			local safeSpot: any = chooseSpot(nil)
 			if safeSpot then
@@ -896,7 +1014,7 @@ end
 
 local function cancelCast()
 	if Cast.state(LocalPlayer) ~= nil then
-		pcall(Client.cancel)
+		cancelFishing()
 	end
 end
 
@@ -1040,6 +1158,7 @@ end))
 local function cleanup()
 	CONFIG.Enabled = false
 	setSaver(false)
+	table.clear(webhook.queue)
 	if (state :: any).menu then
 		(state :: any).menu:destroy()
 		;(state :: any).menu = nil
@@ -1205,6 +1324,65 @@ local function buildMenu(WindUI: any)
 		Value = CONFIG.AntiAFK,
 		Callback = function(v)
 			CONFIG.AntiAFK = v
+		end,
+	})
+
+	local logs = window:Tab({ Title = "Discord", Icon = "bell" })
+	local function notify(text: string)
+		WindUI:Notify({ Title = "Discord", Content = text, Duration = 4 })
+	end
+
+	local saved = ""
+	if type(isfile) == "function" then
+		pcall(function()
+			if isfile(WEBHOOK_FILE) then
+				saved = readfile(WEBHOOK_FILE)
+			end
+		end)
+	end
+	logs:Input({
+		Title = "Ссылка вебхука",
+		Desc = "Никому не показывай: по ней можно писать в твой канал",
+		Placeholder = "https://discord.com/api/webhooks/...",
+		Value = saved,
+		Callback = function(value: string)
+			local url = (string.gsub(value, "%s", ""))
+			if url ~= "" and not isWebhookUrl(url) then
+				CONFIG.WebhookUrl = ""
+				notify("Это не ссылка на вебхук Discord")
+				return
+			end
+			CONFIG.WebhookUrl = url
+			if type(writefile) == "function" then
+				pcall(writefile, WEBHOOK_FILE, url)
+			end
+		end,
+	})
+	logs:Toggle({
+		Title = "Писать об удачной рыбалке",
+		Value = CONFIG.LogCatches,
+		Callback = function(v)
+			CONFIG.LogCatches = v
+		end,
+	})
+	logs:Toggle({
+		Title = "Писать о неудачной рыбалке",
+		Value = CONFIG.LogFails,
+		Callback = function(v)
+			CONFIG.LogFails = v
+		end,
+	})
+	logs:Button({
+		Title = "Отправить тестовое сообщение",
+		Callback = function()
+			if not httpRequest then
+				notify("Этот экзекутор не умеет отправлять запросы")
+			elseif not isWebhookUrl(CONFIG.WebhookUrl) then
+				notify("Сначала вставь ссылку и нажми Enter")
+			else
+				local ok, code = postWebhook("🔔 Проверка вебхука", 0x3498DB)
+				notify(if ok then "Отправлено" else "Ошибка, HTTP " .. code)
+			end
 		end,
 	})
 
