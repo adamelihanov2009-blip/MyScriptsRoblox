@@ -985,59 +985,103 @@ _G.TSBAutoFish = {
 }
 
 ----------------------------------------------------------------
--- Menu (UI library lives in ui-library.lua in the same repo)
+-- Menu: Obsidian UI library (MIT, github.com/deividcomsono/Obsidian)
+-- pinned to a fixed commit so an upstream change can't silently alter what runs
 ----------------------------------------------------------------
-local LIBRARY_URL = "https://raw.githubusercontent.com/adamelihanov2009-blip/MyScriptsRoblox/main/ui-library.lua"
+local LIBRARY_URL = "https://raw.githubusercontent.com/deividcomsono/Obsidian/94394938c3130a10dd5932dcf0e261224efc6cd6/Library.lua"
 
 local function buildMenu(Library: any)
-	local window = Library.new({ title = "TSB Fisher", short = "Рыбалка" })
-	;(state :: any).menu = window
+	local window = Library:CreateWindow({
+		Title = "TSB Fisher",
+		Footer = "RightShift или кнопка Toggle: скрыть меню",
+		Size = UDim2.fromOffset(500, 320),
+		Font = Enum.Font.Gotham,
+		CornerRadius = 8,
+		ShowCustomCursor = false,
+		DisableSearch = true,
+		Resizable = false,
+		ToggleKeybind = Enum.KeyCode.RightShift,
+	})
+	;(state :: any).menu = {
+		destroy = function()
+			Library:Unload()
+		end,
+	}
 
-	window:status(function()
-		local detail = "Поклёвок за сессию: " .. state.bites
+	local tab = window:AddTab("Рыбалка", "fish")
+	local controls = tab:AddLeftGroupbox("Управление")
+	local info = tab:AddRightGroupbox("Статус")
+
+	controls:AddToggle("Fishing", { Text = "Авто-рыбалка", Default = CONFIG.Enabled, Callback = setEnabled })
+	controls:AddToggle("AntiThreat", {
+		Text = "Уходить от игроков",
+		Default = CONFIG.AntiThreat,
+		Callback = function(v)
+			CONFIG.AntiThreat = v
+		end,
+	})
+	controls:AddToggle("AntiAFK", {
+		Text = "Анти-АФК",
+		Default = CONFIG.AntiAFK,
+		Callback = function(v)
+			CONFIG.AntiAFK = v
+		end,
+	})
+
+	local status = info:AddLabel("...", true)
+	local bites = info:AddLabel("...", true)
+	info:AddButton({
+		Text = "Сменить позицию",
+		Func = function()
+			local character = LocalPlayer.Character
+			local hrp = character and character:FindFirstChild("HumanoidRootPart")
+			if hrp and CONFIG.Enabled then
+				switchSpot(hrp)
+			end
+		end,
+	})
+	info:AddButton({
+		Text = "Выгрузить и выйти на берег",
+		Func = function()
+			surface()
+			cleanup()
+		end,
+	})
+
+	local function statusText(): string
 		if not CONFIG.Enabled then
-			return "Выключено", detail, "off"
+			return "Выключено"
 		end
 		local cast = Cast.state(LocalPlayer)
 		if state.busy then
-			return "Перезапускаю удочку", detail, "cast"
+			return "Перезапускаю удочку"
 		elseif not cast then
-			return "Забрасываю", detail, "cast"
+			return "Забрасываю"
 		elseif cast.phase == "nibble" then
-			return "Клюёт", detail, "nibble"
+			return "Клюёт"
 		elseif cast.phase == "bite" then
-			return "Вытягиваю", detail, "reel"
+			return "Вытягиваю"
 		end
-		return "Жду поклёвку", detail, "wait"
-	end)
+		return "Жду поклёвку"
+	end
 
-	window:toggles({
-		{ "Авто-рыбалка", function()
-			return CONFIG.Enabled
-		end, setEnabled },
-		{ "Уходить от игроков", function()
-			return CONFIG.AntiThreat
-		end, function(v)
-			CONFIG.AntiThreat = v
-		end },
-		{ "Анти-АФК", function()
-			return CONFIG.AntiAFK
-		end, function(v)
-			CONFIG.AntiAFK = v
-		end },
-	})
-
-	window:button("Сменить позицию", function()
-		local character = LocalPlayer.Character
-		local hrp = character and character:FindFirstChild("HumanoidRootPart")
-		if hrp and CONFIG.Enabled then
-			switchSpot(hrp)
+	local shownStatus, shownBites, elapsed = nil, nil, 1
+	table.insert(state.connections, RunService.Heartbeat:Connect(function(dt: number)
+		elapsed += dt
+		if elapsed < 0.25 then
+			return
 		end
-	end)
-	window:button("Выгрузить и выйти на берег", function()
-		surface()
-		cleanup()
-	end, "quiet")
+		elapsed = 0
+		local text = statusText()
+		if text ~= shownStatus then
+			shownStatus = text
+			status:SetText(text)
+		end
+		if state.bites ~= shownBites then
+			shownBites = state.bites
+			bites:SetText("Поклёвок за сессию: " .. state.bites)
+		end
+	end))
 end
 
 -- the bot keeps working even if the menu fails to download

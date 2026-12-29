@@ -1,7 +1,7 @@
 # MyScriptsRoblox
 
 - `tsb-auto-fisher.lua` — авто-рыбалка для The Strongest Battlegrounds
-- `ui-library.lua` — маленькая библиотека меню (мышь и тач)
+- меню: библиотека [Obsidian](https://github.com/deividcomsono/Obsidian) (MIT)
 
 Запуск:
 
