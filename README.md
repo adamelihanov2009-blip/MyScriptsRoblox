@@ -1,7 +1,8 @@
 # MyScriptsRoblox
 
 - `tsb-auto-fisher.lua` — авто-рыбалка для The Strongest Battlegrounds
-- меню: библиотека [Obsidian](https://github.com/deividcomsono/Obsidian) (MIT)
+- меню: библиотека [WindUI](https://github.com/Footagesus/WindUI) (MIT), скрыть/показать: кнопка «TSB Fisher» или RightShift
+- АФК анти-лаг (вкладка «АФК и лаги»): выключает 3D-графику и ограничивает FPS, текстуры и объекты карты не удаляет
 
 Запуск:
 

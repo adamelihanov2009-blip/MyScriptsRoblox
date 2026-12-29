@@ -41,6 +41,10 @@ local CONFIG = {
 	ThreatRadius = 20,
 	AntiKnockback = true, -- lock position against skill knockback/pulls & strip foreign velocity movers
 	AntiAFK = true, -- prevent the 20 minute idle kick
+	AfkSaver = false, -- AFK anti-lag: stop 3D rendering + cap FPS (nothing in the map is deleted)
+	AfkFps = 15, -- FPS cap while the saver is on
+	AfkReelFps = 60, -- FPS cap during the reel minigame, so the bot doesn't lose fish
+	NormalFps = 60, -- FPS cap to restore if the executor can't report the current one
 	AutoOpenPresent = true, -- automatically open caught presents via ChristmasShop.Fx
 	StuckTimeout = 18, -- seconds without a new bite before moving to the next spot
 	ReelTimeout = 45, -- seconds before a hung minigame counts as stuck
@@ -919,8 +923,123 @@ local function setStealth(mode: string)
 	state.lastMoveAt = 0
 end
 
+----------------------------------------------------------------
+-- AFK anti-lag. It only switches rendering off and caps FPS: no textures or parts are
+-- removed or changed (mass edits of the map cause a long freeze and can't be undone).
+----------------------------------------------------------------
+local saver = {
+	gui = nil :: ScreenGui?,
+	label = nil :: TextLabel?,
+	previousFps = nil :: number?,
+	appliedFps = nil :: number?,
+	setToggle = nil :: ((boolean) -> ())?,
+}
+
+local function setFps(fps: number)
+	if type(setfpscap) == "function" and saver.appliedFps ~= fps then
+		saver.appliedFps = fps
+		pcall(setfpscap, fps)
+	end
+end
+
+local setSaver: (boolean) -> ()
+
+local function createSaverScreen()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "TSBAfkSaver"
+	gui.IgnoreGuiInset = true
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 1000000 -- above the game HUD, below our menu
+
+	local back = Instance.new("Frame")
+	back.Size = UDim2.fromScale(1, 1)
+	back.BackgroundColor3 = Color3.fromRGB(8, 8, 12)
+	back.BorderSizePixel = 0
+	back.Active = true -- swallow accidental taps
+	back.Parent = gui
+
+	local label = Instance.new("TextLabel")
+	label.AnchorPoint = Vector2.new(0.5, 0.5)
+	label.Position = UDim2.fromScale(0.5, 0.45)
+	label.Size = UDim2.new(0.9, 0, 0, 90)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamMedium
+	label.TextSize = 18
+	label.TextColor3 = Color3.fromRGB(190, 190, 205)
+	label.TextWrapped = true
+	label.Text = "АФК-режим"
+	label.Parent = back
+
+	local button = Instance.new("TextButton")
+	button.AnchorPoint = Vector2.new(0.5, 0.5)
+	button.Position = UDim2.fromScale(0.5, 0.65)
+	button.Size = UDim2.fromOffset(220, 46)
+	button.BackgroundColor3 = Color3.fromRGB(45, 45, 60)
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 16
+	button.TextColor3 = Color3.new(1, 1, 1)
+	button.Text = "Вернуть картинку"
+	button.Parent = back
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = button
+	button.Activated:Connect(function()
+		setSaver(false)
+	end)
+
+	local parented = type(gethui) == "function" and pcall(function()
+		gui.Parent = gethui()
+	end)
+	if not parented then
+		gui.Parent = PlayerGui
+	end
+	saver.gui = gui
+	saver.label = label
+end
+
+function setSaver(on: boolean)
+	if on == (saver.gui ~= nil) then
+		return
+	end
+	CONFIG.AfkSaver = on
+	if on then
+		if type(getfpscap) == "function" then
+			local ok, cap = pcall(getfpscap)
+			saver.previousFps = if ok and type(cap) == "number" and cap > 0 then cap else nil
+		end
+		createSaverScreen()
+		pcall(RunService.Set3dRenderingEnabled, RunService, false)
+		setFps(CONFIG.AfkFps)
+	else
+		pcall(RunService.Set3dRenderingEnabled, RunService, true)
+		setFps(saver.previousFps or CONFIG.NormalFps)
+		saver.appliedFps = nil
+		if saver.gui then
+			saver.gui:Destroy()
+		end
+		saver.gui = nil
+		saver.label = nil
+	end
+	if saver.setToggle then
+		saver.setToggle(on) -- keep the menu switch in sync
+	end
+end
+
+table.insert(state.connections, RunService.Heartbeat:Connect(function()
+	if not saver.gui then
+		return
+	end
+	local cast = Cast.state(LocalPlayer)
+	local reeling = cast ~= nil and (cast.phase == "nibble" or cast.phase == "bite")
+	setFps(if reeling then CONFIG.AfkReelFps else CONFIG.AfkFps)
+	if saver.label then
+		saver.label.Text = "АФК-режим: 3D-графика выключена\nПоклёвок за сессию: " .. state.bites
+	end
+end))
+
 local function cleanup()
 	CONFIG.Enabled = false
+	setSaver(false)
 	if (state :: any).menu then
 		(state :: any).menu:destroy()
 		;(state :: any).menu = nil
@@ -977,6 +1096,10 @@ _G.TSBAutoFish = {
 		print("[TSB-AutoFish] AFK Mode =", on)
 		return on
 	end,
+	SetSaver = function(val: boolean?)
+		setSaver(if val == nil then not CONFIG.AfkSaver else val)
+		return CONFIG.AfkSaver
+	end,
 	SetStealth = function(mode: string)
 		setStealth(mode)
 		print("[TSB-AutoFish] StealthMode =", mode)
@@ -985,54 +1108,59 @@ _G.TSBAutoFish = {
 }
 
 ----------------------------------------------------------------
--- Menu: Obsidian UI library (MIT, github.com/deividcomsono/Obsidian)
--- pinned to a fixed commit so an upstream change can't silently alter what runs
+-- Menu: WindUI library (MIT, github.com/Footagesus/WindUI)
+-- pinned to a release so a new version can't silently replace what runs
 ----------------------------------------------------------------
-local LIBRARY_URL = "https://raw.githubusercontent.com/deividcomsono/Obsidian/94394938c3130a10dd5932dcf0e261224efc6cd6/Library.lua"
+local LIBRARY_URL = "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua"
 
-local function buildMenu(Library: any)
-	local window = Library:CreateWindow({
+local function buildMenu(WindUI: any)
+	local window = WindUI:CreateWindow({
 		Title = "TSB Fisher",
-		Footer = "RightShift или кнопка Toggle: скрыть меню",
-		Size = UDim2.fromOffset(500, 320),
-		Font = Enum.Font.Gotham,
-		CornerRadius = 8,
-		ShowCustomCursor = false,
-		DisableSearch = true,
+		Author = "авто-рыбалка",
+		Icon = "fish",
+		Folder = "TSBFisher",
+		Theme = "Dark",
+		Size = UDim2.fromOffset(580, 380),
+		SideBarWidth = 170,
+		Transparent = false,
+		Acrylic = false, -- the blur effect costs FPS
 		Resizable = false,
-		ToggleKeybind = Enum.KeyCode.RightShift,
+		ToggleKey = Enum.KeyCode.RightShift,
+		OpenButton = {
+			Title = "TSB Fisher",
+			Enabled = true,
+			Draggable = true,
+			OnlyMobile = false,
+		},
 	})
 	;(state :: any).menu = {
 		destroy = function()
-			Library:Unload()
+			saver.setToggle = nil
+			window:Destroy()
 		end,
 	}
+	-- WindUI draws behind everything by default; lift it above the AFK screen
+	WindUI.ScreenGui.DisplayOrder = 1000001
+	WindUI.DropdownGui.DisplayOrder = 1000002
+	WindUI.NotificationGui.DisplayOrder = 1000003
+	WindUI.TooltipGui.DisplayOrder = 1000004
 
-	local tab = window:AddTab("Рыбалка", "fish")
-	local controls = tab:AddLeftGroupbox("Управление")
-	local info = tab:AddRightGroupbox("Статус")
+	local fishing = window:Tab({ Title = "Рыбалка", Icon = "fish" })
+	local afk = window:Tab({ Title = "АФК и лаги", Icon = "moon" })
 
-	controls:AddToggle("Fishing", { Text = "Авто-рыбалка", Default = CONFIG.Enabled, Callback = setEnabled })
-	controls:AddToggle("AntiThreat", {
-		Text = "Уходить от игроков",
-		Default = CONFIG.AntiThreat,
+	local status = fishing:Paragraph({ Title = "Статус", Desc = "..." })
+	fishing:Toggle({ Title = "Авто-рыбалка", Value = CONFIG.Enabled, Callback = setEnabled })
+	fishing:Toggle({
+		Title = "Уходить от игроков",
+		Desc = "Менять позицию, если кто-то подошёл близко",
+		Value = CONFIG.AntiThreat,
 		Callback = function(v)
 			CONFIG.AntiThreat = v
 		end,
 	})
-	controls:AddToggle("AntiAFK", {
-		Text = "Анти-АФК",
-		Default = CONFIG.AntiAFK,
-		Callback = function(v)
-			CONFIG.AntiAFK = v
-		end,
-	})
-
-	local status = info:AddLabel("...", true)
-	local bites = info:AddLabel("...", true)
-	info:AddButton({
-		Text = "Сменить позицию",
-		Func = function()
+	fishing:Button({
+		Title = "Сменить позицию",
+		Callback = function()
 			local character = LocalPlayer.Character
 			local hrp = character and character:FindFirstChild("HumanoidRootPart")
 			if hrp and CONFIG.Enabled then
@@ -1040,13 +1168,47 @@ local function buildMenu(Library: any)
 			end
 		end,
 	})
-	info:AddButton({
-		Text = "Выгрузить и выйти на берег",
-		Func = function()
+	fishing:Button({
+		Title = "Выгрузить и выйти на берег",
+		Callback = function()
 			surface()
 			cleanup()
 		end,
 	})
+
+	local hasCap = type(setfpscap) == "function"
+	local saverToggle = afk:Toggle({
+		Title = "АФК анти-лаг",
+		Desc = if hasCap
+			then "Выключает 3D-графику и ограничивает FPS. Текстуры не удаляются"
+			else "Выключает 3D-графику (ограничить FPS этот экзекутор не умеет)",
+		Value = CONFIG.AfkSaver,
+		Callback = setSaver,
+	})
+	saver.setToggle = function(on: boolean)
+		saverToggle:Set(on, false)
+	end
+	if hasCap then
+		afk:Slider({
+			Title = "FPS в АФК",
+			Desc = "Меньше = меньше нагрев и расход батареи",
+			Step = 1,
+			Value = { Min = 5, Max = 30, Default = CONFIG.AfkFps },
+			Callback = function(v)
+				CONFIG.AfkFps = tonumber(v) or CONFIG.AfkFps
+			end,
+		})
+	end
+	afk:Toggle({
+		Title = "Анти-АФК",
+		Desc = "Не даёт Roblox кикнуть за бездействие",
+		Value = CONFIG.AntiAFK,
+		Callback = function(v)
+			CONFIG.AntiAFK = v
+		end,
+	})
+
+	fishing:Select()
 
 	local function statusText(): string
 		if not CONFIG.Enabled then
@@ -1065,21 +1227,17 @@ local function buildMenu(Library: any)
 		return "Жду поклёвку"
 	end
 
-	local shownStatus, shownBites, elapsed = nil, nil, 1
+	local shown, elapsed = nil, 1
 	table.insert(state.connections, RunService.Heartbeat:Connect(function(dt: number)
 		elapsed += dt
 		if elapsed < 0.25 then
 			return
 		end
 		elapsed = 0
-		local text = statusText()
-		if text ~= shownStatus then
-			shownStatus = text
-			status:SetText(text)
-		end
-		if state.bites ~= shownBites then
-			shownBites = state.bites
-			bites:SetText("Поклёвок за сессию: " .. state.bites)
+		local text = statusText() .. " · поклёвок: " .. state.bites
+		if text ~= shown then
+			shown = text
+			status:SetDesc(text)
 		end
 	end))
 end
